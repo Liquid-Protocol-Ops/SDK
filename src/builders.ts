@@ -98,15 +98,18 @@ export function buildDescendingMevData(config: DescendingMevFeeConfig): Hex {
 
 // ── Sensible defaults (used by deployToken when the caller omits config) ─────
 
-/** Default dynamic-fee config: 1% base, 5% max, flat (no volatility term). */
+/**
+ * Default dynamic-fee config, matching the Liquid app's live Base launches
+ * (Dec 2026): 1% base fee, rising toward a 5% cap with volatility.
+ */
 export const DEFAULT_DYNAMIC_FEE_VARS: PoolDynamicConfigVars = {
   baseFee: 10_000,
   maxLpFee: 50_000,
-  referenceTickFilterPeriod: 3600n,
-  resetPeriod: 86_400n,
-  resetTickFilter: 500,
-  feeControlNumerator: 0n,
-  decayFilterBps: 9_000,
+  referenceTickFilterPeriod: 300n,
+  resetPeriod: 3600n,
+  resetTickFilter: 100,
+  feeControlNumerator: 100n,
+  decayFilterBps: 5_000,
 };
 
 /** Default MEV schedule: 50% → 1% over 120s (the max anti-sniper window). */
