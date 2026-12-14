@@ -15,8 +15,8 @@
 ```
 User calls sdk.deployToken(params)
   └─► Factory deploys token + Uniswap V4 pool
-       ├─► Hook (Static Fee V2) charges 1% on both buys and sells
-       ├─► MEV module (Sniper Auction V2) charges 80% → 40% decaying over 20s
+       ├─► Hook (Dynamic Fee V2) charges 1% base, up to 5% with volatility
+       ├─► MEV module (Descending Fees) charges 50% → 1% decaying over 120s
        ├─► LP Locker permanently locks all liquidity (5-position "Liquid" layout)
        ├─► Fee Locker accumulates creator rewards in WETH (FeePreference.Paired)
        └─► Optional extensions: dev buy, vault, airdrop
@@ -133,16 +133,16 @@ const ext = sdk.buildDevBuyExtension({ ethAmount: parseEther("0.1"), recipient: 
 
 | Parameter | Default Value |
 |-----------|---------------|
-| `hook` | `HOOK_STATIC_FEE_V2` (1% buy + 1% sell) |
+| `hook` | `HOOK_DYNAMIC_FEE_V2` (1% base, up to 5%) |
 | `pairedToken` | `WETH` |
 | `tickIfToken0IsLiquid` | `-230400` (~10 ETH / ~$20K market cap) |
 | `tickSpacing` | `200` |
 | `locker` | `LP_LOCKER_FEE_CONVERSION` |
 | `rewardRecipients` | `[deployer]` (100%) |
 | `positionBps` | `[1000, 5000, 1500, 2000, 500]` (5-position Liquid layout) |
-| `mevModule` | `SNIPER_AUCTION_V2` (80% → 40% over 20s) |
+| `mevModule` | `MEV_DESCENDING_FEES` (50% → 1% over 120s) |
 | `lockerData` | `FeePreference.Paired` (ETH-only fee accumulation) |
-| `poolData` | `encodeStaticFeePoolData(100, 100)` (1% sell, 1% buy) |
+| `poolData` | `buildDynamicFeePoolData(DEFAULT_DYNAMIC_FEE_VARS)` |
 
 ### Token Discovery
 

@@ -117,11 +117,12 @@ Every token gets 100 billion supply (18 decimals), a Uniswap V4 pool, and locked
 
 | Field | Default |
 |-------|---------|
-| hook | Static fee V2 (1% buy + 1% sell) |
+| hook | Dynamic fee V2 (1% base, up to 5% with volatility) |
 | tickSpacing | 200 |
 | tickIfToken0IsLiquid | -230400 (~10 ETH market cap) |
 | positions | 5-position Liquid layout: 10%/50%/15%/20%/5% |
-| mevModule | Sniper Auction V2 (80%→40% over 20s) |
+| mevModule | Descending fees (50%→1% over 120s) |
+| chain | Base (8453); pass chainId 4663 for Robinhood Chain |
 | rewardRecipients | [deployer] at 100% |
 | context | {"interface":"SDK"} |
 

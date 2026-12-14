@@ -1,6 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { LiquidSDK } from "../../src/client";
 import { ADDRESSES, EXTERNAL, DEFAULTS, POOL_POSITIONS } from "../../src/constants";
+import {
+  buildDynamicFeePoolData,
+  buildDescendingMevData,
+  DEFAULT_DYNAMIC_FEE_VARS,
+  DEFAULT_DESCENDING_MEV,
+} from "../../src/builders";
+import { encodeStaticFeePoolData, encodeSniperAuctionData } from "../../src/utils/encoding";
 
 const MOCK_ACCOUNT = "0x1234567890abcdef1234567890abcdef12345678" as const;
 
@@ -53,9 +60,9 @@ describe("deployToken parameter defaults", () => {
     return call.args[0]; // DeploymentConfig
   }
 
-  it("defaults hook to ADDRESSES.HOOK_STATIC_FEE_V2", async () => {
+  it("defaults hook to ADDRESSES.HOOK_DYNAMIC_FEE_V2", async () => {
     const config = await callDeployAndGetArgs({ name: "Test", symbol: "TST" });
-    expect(config.poolConfig.hook).toBe(ADDRESSES.HOOK_STATIC_FEE_V2);
+    expect(config.poolConfig.hook).toBe(ADDRESSES.HOOK_DYNAMIC_FEE_V2);
   });
 
   it("defaults pairedToken to EXTERNAL.WETH", async () => {
@@ -68,9 +75,9 @@ describe("deployToken parameter defaults", () => {
     expect(config.lockerConfig.locker).toBe(ADDRESSES.LP_LOCKER_FEE_CONVERSION);
   });
 
-  it("defaults mevModule to ADDRESSES.SNIPER_AUCTION_V2", async () => {
+  it("defaults mevModule to ADDRESSES.MEV_DESCENDING_FEES", async () => {
     const config = await callDeployAndGetArgs({ name: "Test", symbol: "TST" });
-    expect(config.mevModuleConfig.mevModule).toBe(ADDRESSES.SNIPER_AUCTION_V2);
+    expect(config.mevModuleConfig.mevModule).toBe(ADDRESSES.MEV_DESCENDING_FEES);
   });
 
   it("defaults tickIfToken0IsLiquid to -230400", async () => {
@@ -107,17 +114,44 @@ describe("deployToken parameter defaults", () => {
     );
   });
 
-  it("defaults poolData to encoded static 1% fee (not empty 0x)", async () => {
+  it("defaults poolData to the encoded dynamic-fee config (the hook reverts on 0x)", async () => {
     const config = await callDeployAndGetArgs({ name: "Test", symbol: "TST" });
-    expect(config.poolConfig.poolData).not.toBe("0x");
-    // Should be a valid hex-encoded ABI string
-    expect(config.poolConfig.poolData).toMatch(/^0x[0-9a-f]+$/);
+    expect(config.poolConfig.poolData).toBe(
+      buildDynamicFeePoolData(DEFAULT_DYNAMIC_FEE_VARS)
+    );
   });
 
-  it("defaults mevModuleData to encoded sniper auction (not empty 0x)", async () => {
+  it("defaults mevModuleData to the encoded descending-fee schedule", async () => {
     const config = await callDeployAndGetArgs({ name: "Test", symbol: "TST" });
-    expect(config.mevModuleConfig.mevModuleData).not.toBe("0x");
-    expect(config.mevModuleConfig.mevModuleData).toMatch(/^0x[0-9a-f]+$/);
+    expect(config.mevModuleConfig.mevModuleData).toBe(
+      buildDescendingMevData(DEFAULT_DESCENDING_MEV)
+    );
+  });
+
+  it("still encodes static-fee poolData when the static hook is chosen", async () => {
+    const config = await callDeployAndGetArgs({
+      name: "Test",
+      symbol: "TST",
+      hook: ADDRESSES.HOOK_STATIC_FEE_V2,
+    });
+    expect(config.poolConfig.poolData).toBe(
+      encodeStaticFeePoolData(DEFAULTS.LIQUID_FEE_BPS, DEFAULTS.PAIRED_FEE_BPS)
+    );
+  });
+
+  it("still encodes sniper-auction data when the sniper auction is chosen", async () => {
+    const config = await callDeployAndGetArgs({
+      name: "Test",
+      symbol: "TST",
+      mevModule: ADDRESSES.SNIPER_AUCTION_V2,
+    });
+    expect(config.mevModuleConfig.mevModuleData).toBe(
+      encodeSniperAuctionData({
+        startingFee: DEFAULTS.SNIPER_STARTING_FEE,
+        endingFee: DEFAULTS.SNIPER_ENDING_FEE,
+        secondsToDecay: DEFAULTS.SNIPER_SECONDS_TO_DECAY,
+      })
+    );
   });
 
   it("generates salt from keccak256(encodePacked(name, symbol, timestamp))", async () => {

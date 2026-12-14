@@ -14,9 +14,17 @@ import {
   parseAbiItem,
   zeroAddress,
 } from "viem";
-import { base } from "viem/chains";
-import { ADDRESSES, EXTERNAL, DEFAULT_CHAIN_ID, DEFAULTS, POOL_POSITIONS, FEE, TOKEN } from "./constants";
+import { DEFAULT_CHAIN_ID, DEFAULTS, POOL_POSITIONS, FEE, TOKEN, getChainConfig } from "./constants";
+import type { ChainConfig, SupportedChainId } from "./constants";
 import { encodeStaticFeePoolData, encodeSniperAuctionData, encodeFeeConversionLockerData, FeePreference } from "./utils/encoding";
+import {
+  buildDescendingMevData,
+  buildDynamicFeePoolData,
+  DEFAULT_DESCENDING_MEV,
+  DEFAULT_DYNAMIC_FEE_VARS,
+} from "./builders";
+import { buildLadder, type LadderInput, type LadderResult } from "./ladder";
+import { mineTokenSalt } from "./salt";
 import { buildContext } from "./utils/context";
 import { LiquidFactoryAbi } from "./abis/LiquidFactory";
 import { LiquidFeeLockerAbi } from "./abis/LiquidFeeLocker";
@@ -53,13 +61,71 @@ import type {
   VaultAllocation,
 } from "./types";
 
+export interface LaunchWithLadderParams {
+  name: string;
+  symbol: string;
+  pairedToken: Address;
+  ladder: LadderInput | LadderResult;
+  /** Token admin / owner. Used as BOTH the CREATE2 salt-mining admin (so the
+   *  deployed address matches the prediction) and `tokenConfig.tokenAdmin`.
+   *  Defaults to the broadcasting account. Set this to hand ownership to a Safe. */
+  tokenAdmin?: Address;
+  image?: string;
+  metadata?: string;
+  context?: string;
+  rewardRecipients?: Address[];
+  rewardBps?: number[];
+  rewardAdmins?: Address[];
+  feePreference?: FeePreference;
+  dryRun?: boolean;
+}
+
+export interface LaunchWithLadderResult {
+  ladder: LadderResult;
+  salt: Hex;
+  predictedToken: Address;
+  deployParams: DeployTokenParams;
+  result?: DeployTokenResult;
+}
+
 export class LiquidSDK {
   public readonly publicClient: PublicClient;
   public readonly walletClient?: WalletClient;
+  /** Chain this SDK instance targets (Base 8453 unless `chainId` was passed). */
+  public readonly chainId: SupportedChainId;
+  /** viem chain for `chainId`. */
+  public readonly chain: ChainConfig["chain"];
+  /** Liquid protocol addresses for `chainId`. */
+  public readonly addresses: ChainConfig["addresses"];
+  /** External (Uniswap v4, WETH) addresses for `chainId`. */
+  public readonly external: ChainConfig["external"];
 
   constructor(config: LiquidSDKConfig) {
+    // Resolve chain + address sets once. Defaults to Base (8453) when the
+    // caller omits chainId, so existing Base callers are unaffected.
+    this.chainId = (config.chainId ?? DEFAULT_CHAIN_ID) as SupportedChainId;
+    const cfg = getChainConfig(this.chainId); // throws on unsupported chainId
+    this.chain = cfg.chain;
+    this.addresses = cfg.addresses;
+    this.external = cfg.external;
+
+    // Fail fast: a client that declares a chain must match chainId. Clients
+    // without a declared chain are left as they are.
+    const pubChainId = config.publicClient?.chain?.id;
+    if (pubChainId !== undefined && pubChainId !== this.chainId) {
+      throw new Error(
+        `publicClient chain (${pubChainId}) does not match SDK chainId (${this.chainId})`,
+      );
+    }
+    const walChainId = config.walletClient?.chain?.id;
+    if (walChainId !== undefined && walChainId !== this.chainId) {
+      throw new Error(
+        `walletClient chain (${walChainId}) does not match SDK chainId (${this.chainId})`,
+      );
+    }
+
     this.publicClient = config.publicClient ?? createPublicClient({
-      chain: base,
+      chain: this.chain,
       transport: http(),
     });
     this.walletClient = config.walletClient;
@@ -112,7 +178,7 @@ export class LiquidSDK {
     );
 
     return {
-      extension: ADDRESSES.UNIV4_ETH_DEV_BUY,
+      extension: this.addresses.UNIV4_ETH_DEV_BUY,
       msgValue: devBuy.ethAmount,
       extensionBps: 0,
       extensionData,
@@ -171,7 +237,7 @@ export class LiquidSDK {
     );
 
     return {
-      extension: ADDRESSES.VAULT,
+      extension: this.addresses.VAULT,
       msgValue: 0n,
       extensionBps: vault.allocationBps,
       extensionData,
@@ -245,7 +311,7 @@ export class LiquidSDK {
     );
 
     return {
-      extension: ADDRESSES.AIRDROP_V2,
+      extension: this.addresses.AIRDROP_V2,
       msgValue: 0n,
       extensionBps: airdrop.allocationBps,
       extensionData,
@@ -392,7 +458,7 @@ export class LiquidSDK {
     // fact. Fail closed and point at the USD-anchored helper.
     if (
       params.pairedToken !== undefined &&
-      getAddress(params.pairedToken) !== getAddress(EXTERNAL.WETH) &&
+      getAddress(params.pairedToken) !== getAddress(this.external.WETH) &&
       params.tickIfToken0IsLiquid === undefined
     ) {
       throw new Error(
@@ -425,30 +491,37 @@ export class LiquidSDK {
         image: params.image ?? "",
         metadata: params.metadata ?? "",
         context: params.context ?? buildContext(),
-        originatingChainId: BigInt(DEFAULT_CHAIN_ID),
+        originatingChainId: BigInt(this.chainId),
       },
       poolConfig: {
-        hook: params.hook ?? DEFAULTS.HOOK,
-        pairedToken: params.pairedToken ?? EXTERNAL.WETH,
+        hook: params.hook ?? this.addresses.HOOK_DYNAMIC_FEE_V2,
+        pairedToken: params.pairedToken ?? this.external.WETH,
         tickIfToken0IsLiquid:
           params.tickIfToken0IsLiquid ?? DEFAULTS.TICK_IF_TOKEN0_IS_LIQUID,
         tickSpacing: params.tickSpacing ?? DEFAULTS.TICK_SPACING,
         poolData:
           params.poolData ??
-          encodeStaticFeePoolData(
-            DEFAULTS.LIQUID_FEE_BPS,
-            DEFAULTS.PAIRED_FEE_BPS,
-          ),
+          // The dynamic-fee hook reverts on empty poolData, so always encode
+          // its config. Only applies when the caller left `hook` unset too;
+          // a custom hook with no poolData gets the static-fee layout it
+          // historically defaulted to.
+          (params.hook === undefined ||
+          getAddress(params.hook) === getAddress(this.addresses.HOOK_DYNAMIC_FEE_V2)
+            ? buildDynamicFeePoolData(DEFAULT_DYNAMIC_FEE_VARS)
+            : encodeStaticFeePoolData(
+                DEFAULTS.LIQUID_FEE_BPS,
+                DEFAULTS.PAIRED_FEE_BPS,
+              )),
       },
       lockerConfig: (() => {
-        const locker = params.locker ?? DEFAULTS.LOCKER;
+        const locker = params.locker ?? this.addresses.LP_LOCKER_FEE_CONVERSION;
         const rewardRecipients = params.rewardRecipients ?? [account];
         const rewardBps = params.rewardBps ?? [10000];
 
         // Auto-encode lockerData for fee conversion locker:
         // one FeePreference.Paired entry per reward recipient (fees → WETH)
         let lockerData = params.lockerData ?? "0x";
-        if (lockerData === "0x" && getAddress(locker) === getAddress(ADDRESSES.LP_LOCKER_FEE_CONVERSION)) {
+        if (lockerData === "0x" && getAddress(locker) === getAddress(this.addresses.LP_LOCKER_FEE_CONVERSION)) {
           lockerData = encodeFeeConversionLockerData(
             rewardRecipients.map(() => FeePreference.Paired),
           );
@@ -472,14 +545,19 @@ export class LiquidSDK {
         };
       })(),
       mevModuleConfig: {
-        mevModule: params.mevModule ?? DEFAULTS.MEV_MODULE,
+        mevModule: params.mevModule ?? this.addresses.MEV_DESCENDING_FEES,
         mevModuleData:
           params.mevModuleData ??
-          encodeSniperAuctionData({
-            startingFee: DEFAULTS.SNIPER_STARTING_FEE,
-            endingFee: DEFAULTS.SNIPER_ENDING_FEE,
-            secondsToDecay: DEFAULTS.SNIPER_SECONDS_TO_DECAY,
-          }),
+          // Same idea as poolData: descending-fee config by default, the
+          // sniper-auction layout for any other module (the old default).
+          (params.mevModule === undefined ||
+          getAddress(params.mevModule) === getAddress(this.addresses.MEV_DESCENDING_FEES)
+            ? buildDescendingMevData(DEFAULT_DESCENDING_MEV)
+            : encodeSniperAuctionData({
+                startingFee: DEFAULTS.SNIPER_STARTING_FEE,
+                endingFee: DEFAULTS.SNIPER_ENDING_FEE,
+                secondsToDecay: DEFAULTS.SNIPER_SECONDS_TO_DECAY,
+              })),
       },
       extensionConfigs: [...(params.extensions ?? [])],
     };
@@ -512,7 +590,7 @@ export class LiquidSDK {
     let gas: bigint;
     try {
       const estimated = await this.publicClient.estimateContractGas({
-        address: ADDRESSES.FACTORY,
+        address: this.addresses.FACTORY,
         abi: LiquidFactoryAbi,
         functionName: "deployToken",
         args: [deploymentConfig],
@@ -544,13 +622,13 @@ export class LiquidSDK {
     }
 
     const txHash = await this.walletClient.writeContract({
-      address: ADDRESSES.FACTORY,
+      address: this.addresses.FACTORY,
       abi: LiquidFactoryAbi,
       functionName: "deployToken",
       args: [deploymentConfig],
       value: msgValue,
       gas,
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
 
@@ -608,11 +686,91 @@ export class LiquidSDK {
     };
   }
 
+  /**
+   * Compute a multi-position liquidity ladder, mine a CREATE2 salt so the
+   * new token sorts below `pairedToken` (so the ladder's ticks apply as
+   * written), and (unless `dryRun`) deploy via `deployToken`. Accepts either
+   * a `LadderInput` (computed here via `buildLadder`) or an already-computed
+   * `LadderResult`.
+   */
+  async launchWithLadder(
+    params: LaunchWithLadderParams,
+  ): Promise<LaunchWithLadderResult> {
+    if (!this.walletClient?.account)
+      throw new Error("walletClient with account required for launchWithLadder");
+    const account = this.walletClient.account.address as Address;
+    const tokenAdmin = params.tokenAdmin ?? account;
+
+    const ladder: LadderResult =
+      "tickLower" in params.ladder ? params.ladder : buildLadder(params.ladder);
+
+    // image/metadata/context are constructor args of the token, so they feed
+    // the CREATE2 address. Fix them here and pass the same values to
+    // deployToken, or the deployed address won't match the prediction.
+    const image = params.image ?? "";
+    const metadata = params.metadata ?? "";
+    const context = params.context ?? buildContext();
+
+    const { salt, predictedToken } = mineTokenSalt({
+      factory: this.addresses.FACTORY,
+      admin: tokenAdmin,
+      name: params.name,
+      symbol: params.symbol,
+      image,
+      metadata,
+      context,
+      chainId: this.chainId,
+      pairedToken: params.pairedToken,
+    });
+
+    const rewardRecipients = params.rewardRecipients ?? [tokenAdmin];
+    const feePreference = params.feePreference ?? FeePreference.Paired;
+
+    const rewardAdmins = params.rewardAdmins ?? rewardRecipients;
+    const rewardBps =
+      params.rewardBps ?? (rewardRecipients.length === 1 ? [10000] : undefined);
+    if (!rewardBps || rewardBps.length !== rewardRecipients.length)
+      throw new Error(
+        "rewardBps is required and must match rewardRecipients length for multi-recipient launches",
+      );
+    if (rewardAdmins.length !== rewardRecipients.length)
+      throw new Error("rewardAdmins must match rewardRecipients length");
+    if (rewardBps.reduce((s, x) => s + x, 0) !== 10000)
+      throw new Error("rewardBps must sum to 10000");
+
+    const deployParams: DeployTokenParams = {
+      name: params.name,
+      symbol: params.symbol,
+      tokenAdmin,
+      salt,
+      image,
+      metadata,
+      context,
+      pairedToken: params.pairedToken,
+      tickIfToken0IsLiquid: ladder.tickIfToken0IsLiquid,
+      tickSpacing: ladder.tickSpacing,
+      tickLower: ladder.tickLower,
+      tickUpper: ladder.tickUpper,
+      positionBps: ladder.positionBps,
+      rewardRecipients,
+      rewardBps,
+      rewardAdmins,
+      lockerData: encodeFeeConversionLockerData(
+        rewardRecipients.map(() => feePreference),
+      ),
+    };
+
+    if (params.dryRun) return { ladder, salt, predictedToken, deployParams };
+
+    const result = await this.deployToken(deployParams);
+    return { ladder, salt, predictedToken, deployParams, result };
+  }
+
   // ── Token Info ────────────────────────────────────────────────────
 
   async getDeploymentInfo(tokenAddress: Address): Promise<DeploymentInfo> {
     const result = await this.publicClient.readContract({
-      address: ADDRESSES.FACTORY,
+      address: this.addresses.FACTORY,
       abi: LiquidFactoryAbi,
       functionName: "tokenDeploymentInfo",
       args: [tokenAddress],
@@ -669,7 +827,7 @@ export class LiquidSDK {
     poolId: Hex,
     hookAddress?: Address
   ): Promise<PoolDynamicConfigVars> {
-    const hook = hookAddress ?? ADDRESSES.HOOK_DYNAMIC_FEE_V2;
+    const hook = hookAddress ?? this.addresses.HOOK_DYNAMIC_FEE_V2;
     const result = await this.publicClient.readContract({
       address: hook,
       abi: LiquidHookDynamicFeeV2Abi,
@@ -693,7 +851,7 @@ export class LiquidSDK {
     poolId: Hex,
     hookAddress?: Address
   ): Promise<PoolDynamicFeeVars> {
-    const hook = hookAddress ?? ADDRESSES.HOOK_DYNAMIC_FEE_V2;
+    const hook = hookAddress ?? this.addresses.HOOK_DYNAMIC_FEE_V2;
     const result = await this.publicClient.readContract({
       address: hook,
       abi: LiquidHookDynamicFeeV2Abi,
@@ -716,7 +874,7 @@ export class LiquidSDK {
     poolId: Hex,
     hookAddress?: Address
   ): Promise<bigint> {
-    const hook = hookAddress ?? ADDRESSES.HOOK_DYNAMIC_FEE_V2;
+    const hook = hookAddress ?? this.addresses.HOOK_DYNAMIC_FEE_V2;
     return (await this.publicClient.readContract({
       address: hook,
       abi: LiquidHookDynamicFeeV2Abi,
@@ -729,7 +887,7 @@ export class LiquidSDK {
     poolId: Hex,
     hookAddress?: Address
   ): Promise<boolean> {
-    const hook = hookAddress ?? ADDRESSES.HOOK_DYNAMIC_FEE_V2;
+    const hook = hookAddress ?? this.addresses.HOOK_DYNAMIC_FEE_V2;
     return (await this.publicClient.readContract({
       address: hook,
       abi: LiquidHookDynamicFeeV2Abi,
@@ -748,10 +906,10 @@ export class LiquidSDK {
    */
   async getAvailableFees(
     feeOwner: Address,
-    feeToken: Address = EXTERNAL.WETH
+    feeToken: Address = this.external.WETH
   ): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.FEE_LOCKER,
+      address: this.addresses.FEE_LOCKER,
       abi: LiquidFeeLockerAbi,
       functionName: "availableFees",
       args: [feeOwner, feeToken],
@@ -765,10 +923,10 @@ export class LiquidSDK {
    */
   async getFeesToClaim(
     feeOwner: Address,
-    feeToken: Address = EXTERNAL.WETH
+    feeToken: Address = this.external.WETH
   ): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.FEE_LOCKER,
+      address: this.addresses.FEE_LOCKER,
       abi: LiquidFeeLockerAbi,
       functionName: "feesToClaim",
       args: [feeOwner, feeToken],
@@ -780,17 +938,17 @@ export class LiquidSDK {
    * @param feeOwner - Address that receives fees (reward recipient)
    * @param feeToken - The token fees are denominated in. Defaults to WETH.
    */
-  async claimFees(feeOwner: Address, feeToken: Address = EXTERNAL.WETH): Promise<Hash> {
+  async claimFees(feeOwner: Address, feeToken: Address = this.external.WETH): Promise<Hash> {
     if (!this.walletClient?.account) {
       throw new Error("walletClient with account required for claimFees");
     }
 
     return await this.walletClient.writeContract({
-      address: ADDRESSES.FEE_LOCKER,
+      address: this.addresses.FEE_LOCKER,
       abi: LiquidFeeLockerAbi,
       functionName: "claim",
       args: [feeOwner, feeToken],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -801,7 +959,7 @@ export class LiquidSDK {
     tokenAddress: Address
   ): Promise<VaultAllocation> {
     const result = await this.publicClient.readContract({
-      address: ADDRESSES.VAULT,
+      address: this.addresses.VAULT,
       abi: LiquidVaultAbi,
       functionName: "allocation",
       args: [tokenAddress],
@@ -820,7 +978,7 @@ export class LiquidSDK {
 
   async getVaultClaimable(tokenAddress: Address): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.VAULT,
+      address: this.addresses.VAULT,
       abi: LiquidVaultAbi,
       functionName: "amountAvailableToClaim",
       args: [tokenAddress],
@@ -833,11 +991,11 @@ export class LiquidSDK {
     }
 
     return await this.walletClient.writeContract({
-      address: ADDRESSES.VAULT,
+      address: this.addresses.VAULT,
       abi: LiquidVaultAbi,
       functionName: "claim",
       args: [tokenAddress],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -846,7 +1004,7 @@ export class LiquidSDK {
 
   async isFactoryDeprecated(): Promise<boolean> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.FACTORY,
+      address: this.addresses.FACTORY,
       abi: LiquidFactoryAbi,
       functionName: "deprecated",
     })) as boolean;
@@ -857,7 +1015,7 @@ export class LiquidSDK {
     hook: Address
   ): Promise<boolean> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.FACTORY,
+      address: this.addresses.FACTORY,
       abi: LiquidFactoryAbi,
       functionName: "enabledLockers",
       args: [locker, hook],
@@ -869,25 +1027,25 @@ export class LiquidSDK {
   async getAuctionState(poolId: Hex): Promise<SniperAuctionState> {
     const [nextAuctionBlock, round, gasPeg, currentFee] = await Promise.all([
       this.publicClient.readContract({
-        address: ADDRESSES.SNIPER_AUCTION_V2,
+        address: this.addresses.SNIPER_AUCTION_V2,
         abi: LiquidSniperAuctionV2Abi,
         functionName: "nextAuctionBlock",
         args: [poolId],
       }),
       this.publicClient.readContract({
-        address: ADDRESSES.SNIPER_AUCTION_V2,
+        address: this.addresses.SNIPER_AUCTION_V2,
         abi: LiquidSniperAuctionV2Abi,
         functionName: "round",
         args: [poolId],
       }),
       this.publicClient.readContract({
-        address: ADDRESSES.SNIPER_AUCTION_V2,
+        address: this.addresses.SNIPER_AUCTION_V2,
         abi: LiquidSniperAuctionV2Abi,
         functionName: "gasPeg",
         args: [poolId],
       }),
       this.publicClient.readContract({
-        address: ADDRESSES.SNIPER_AUCTION_V2,
+        address: this.addresses.SNIPER_AUCTION_V2,
         abi: LiquidSniperAuctionV2Abi,
         functionName: "getFee",
         args: [poolId],
@@ -904,7 +1062,7 @@ export class LiquidSDK {
 
   async getAuctionFeeConfig(poolId: Hex): Promise<SniperAuctionFeeConfig> {
     const result = await this.publicClient.readContract({
-      address: ADDRESSES.SNIPER_AUCTION_V2,
+      address: this.addresses.SNIPER_AUCTION_V2,
       abi: LiquidSniperAuctionV2Abi,
       functionName: "feeConfig",
       args: [poolId],
@@ -920,7 +1078,7 @@ export class LiquidSDK {
 
   async getAuctionDecayStartTime(poolId: Hex): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.SNIPER_AUCTION_V2,
+      address: this.addresses.SNIPER_AUCTION_V2,
       abi: LiquidSniperAuctionV2Abi,
       functionName: "poolDecayStartTime",
       args: [poolId],
@@ -929,7 +1087,7 @@ export class LiquidSDK {
 
   async getAuctionMaxRounds(): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.SNIPER_AUCTION_V2,
+      address: this.addresses.SNIPER_AUCTION_V2,
       abi: LiquidSniperAuctionV2Abi,
       functionName: "maxRounds",
     })) as bigint;
@@ -940,7 +1098,7 @@ export class LiquidSDK {
     desiredBidAmount: bigint
   ): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.SNIPER_UTIL_V2,
+      address: this.addresses.SNIPER_UTIL_V2,
       abi: LiquidSniperUtilV2Abi,
       functionName: "getTxGasPriceForBidAmount",
       args: [auctionGasPeg, desiredBidAmount],
@@ -992,7 +1150,7 @@ export class LiquidSDK {
     }
 
     const account = this.walletClient.account;
-    const weth = EXTERNAL.WETH;
+    const weth = this.external.WETH;
 
     // ── Auto-wrap ETH → WETH if needed ────────────────────────────────
     const wethBalance = (await this.publicClient.readContract({
@@ -1010,7 +1168,7 @@ export class LiquidSDK {
         functionName: "deposit",
         args: [],
         value: wrapAmount,
-        chain: base,
+        chain: this.chain,
         account,
       });
       await this.publicClient.waitForTransactionReceipt({ hash: wrapTx });
@@ -1035,7 +1193,7 @@ export class LiquidSDK {
       address: weth,
       abi: ERC20Abi,
       functionName: "allowance",
-      args: [account.address, ADDRESSES.SNIPER_UTIL_V2],
+      args: [account.address, this.addresses.SNIPER_UTIL_V2],
     })) as bigint;
 
     if (allowance < params.amountIn) {
@@ -1043,8 +1201,8 @@ export class LiquidSDK {
         address: weth,
         abi: ERC20Abi,
         functionName: "approve",
-        args: [ADDRESSES.SNIPER_UTIL_V2, params.amountIn],
-        chain: base,
+        args: [this.addresses.SNIPER_UTIL_V2, params.amountIn],
+        chain: this.chain,
         account,
       });
       await this.publicClient.waitForTransactionReceipt({ hash: approveTx });
@@ -1065,7 +1223,7 @@ export class LiquidSDK {
         {
           mevModuleSwapData: encodeAbiParameters(
             [{ type: "address" }],
-            [ADDRESSES.SNIPER_UTIL_V2]
+            [this.addresses.SNIPER_UTIL_V2]
           ),
           poolExtensionSwapData: "0x",
         },
@@ -1078,7 +1236,7 @@ export class LiquidSDK {
     // Gas is set manually because eth_estimateGas simulates at baseFee
     // which is below gasPeg, causing the auction check to fail.
     const txHash = await this.walletClient.writeContract({
-      address: ADDRESSES.SNIPER_UTIL_V2,
+      address: this.addresses.SNIPER_UTIL_V2,
       abi: LiquidSniperUtilV2Abi,
       functionName: "bidInAuction",
       args: [
@@ -1092,7 +1250,7 @@ export class LiquidSDK {
         params.round,
       ],
       value: params.bidAmount,
-      chain: base,
+      chain: this.chain,
       account,
       gas: 800_000n,
       maxFeePerGas,
@@ -1106,7 +1264,7 @@ export class LiquidSDK {
 
   async getAirdropInfo(tokenAddress: Address): Promise<AirdropInfo> {
     const result = await this.publicClient.readContract({
-      address: ADDRESSES.AIRDROP_V2,
+      address: this.addresses.AIRDROP_V2,
       abi: LiquidAirdropV2Abi,
       functionName: "airdrops",
       args: [tokenAddress],
@@ -1131,7 +1289,7 @@ export class LiquidSDK {
     allocatedAmount: bigint
   ): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.AIRDROP_V2,
+      address: this.addresses.AIRDROP_V2,
       abi: LiquidAirdropV2Abi,
       functionName: "amountAvailableToClaim",
       args: [tokenAddress, recipient, allocatedAmount],
@@ -1149,11 +1307,11 @@ export class LiquidSDK {
     }
 
     return await this.walletClient.writeContract({
-      address: ADDRESSES.AIRDROP_V2,
+      address: this.addresses.AIRDROP_V2,
       abi: LiquidAirdropV2Abi,
       functionName: "claim",
       args: [tokenAddress, recipient, allocatedAmount, proof],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -1164,7 +1322,7 @@ export class LiquidSDK {
     tokenAddress: Address,
     lockerAddress?: Address
   ): Promise<TokenRewardInfo> {
-    const locker = lockerAddress ?? DEFAULTS.LOCKER;
+    const locker = lockerAddress ?? this.addresses.LP_LOCKER_FEE_CONVERSION;
     const result = await this.publicClient.readContract({
       address: locker,
       abi: LiquidLpLockerAbi,
@@ -1192,13 +1350,13 @@ export class LiquidSDK {
       throw new Error("walletClient with account required for collectRewards");
     }
 
-    const locker = lockerAddress ?? DEFAULTS.LOCKER;
+    const locker = lockerAddress ?? this.addresses.LP_LOCKER_FEE_CONVERSION;
     return await this.walletClient.writeContract({
       address: locker,
       abi: LiquidLpLockerAbi,
       functionName: "collectRewards",
       args: [tokenAddress],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -1213,13 +1371,13 @@ export class LiquidSDK {
       );
     }
 
-    const locker = lockerAddress ?? DEFAULTS.LOCKER;
+    const locker = lockerAddress ?? this.addresses.LP_LOCKER_FEE_CONVERSION;
     return await this.walletClient.writeContract({
       address: locker,
       abi: LiquidLpLockerAbi,
       functionName: "collectRewardsWithoutUnlock",
       args: [tokenAddress],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -1236,13 +1394,13 @@ export class LiquidSDK {
       );
     }
 
-    const locker = lockerAddress ?? DEFAULTS.LOCKER;
+    const locker = lockerAddress ?? this.addresses.LP_LOCKER_FEE_CONVERSION;
     return await this.walletClient.writeContract({
       address: locker,
       abi: LiquidLpLockerAbi,
       functionName: "updateRewardRecipient",
       args: [tokenAddress, rewardIndex, newRecipient],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -1251,7 +1409,7 @@ export class LiquidSDK {
 
   async isExtensionEnabled(extensionAddress: Address): Promise<boolean> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.POOL_EXTENSION_ALLOWLIST,
+      address: this.addresses.POOL_EXTENSION_ALLOWLIST,
       abi: LiquidPoolExtensionAllowlistAbi,
       functionName: "enabledExtensions",
       args: [extensionAddress],
@@ -1262,7 +1420,7 @@ export class LiquidSDK {
 
   async getMevDescendingFeesBlockDelay(): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.MEV_DESCENDING_FEES,
+      address: this.addresses.MEV_DESCENDING_FEES,
       abi: LiquidMevDescendingFeesAbi,
       functionName: "blockDelay",
     })) as bigint;
@@ -1275,7 +1433,7 @@ export class LiquidSDK {
 
   async getPoolUnlockTime(poolId: Hex): Promise<bigint> {
     return (await this.publicClient.readContract({
-      address: ADDRESSES.MEV_DESCENDING_FEES,
+      address: this.addresses.MEV_DESCENDING_FEES,
       abi: LiquidMevDescendingFeesAbi,
       functionName: "poolUnlockTime",
       args: [poolId],
@@ -1297,7 +1455,7 @@ export class LiquidSDK {
       abi: LiquidTokenAbi,
       functionName: "updateImage",
       args: [newImage],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -1318,7 +1476,7 @@ export class LiquidSDK {
       abi: LiquidTokenAbi,
       functionName: "updateMetadata",
       args: [newMetadata],
-      chain: base,
+      chain: this.chain,
       account: this.walletClient.account,
     });
   }
@@ -1358,7 +1516,7 @@ export class LiquidSDK {
    */
   async getTokens(options?: GetTokensOptions): Promise<TokenCreatedEvent[]> {
     const logs = await this.publicClient.getLogs({
-      address: ADDRESSES.FACTORY,
+      address: this.addresses.FACTORY,
       event: parseAbiItem(
         "event TokenCreated(address msgSender, address indexed tokenAddress, address indexed tokenAdmin, string tokenImage, string tokenName, string tokenSymbol, string tokenMetadata, string tokenContext, int24 startingTick, address poolHook, bytes32 poolId, address pairedToken, address locker, address mevModule, uint256 extensionsSupply, address[] extensions)"
       ),
@@ -1411,7 +1569,7 @@ export class LiquidSDK {
    */
   async getTokenEvent(tokenAddress: Address): Promise<TokenCreatedEvent | null> {
     const logs = await this.publicClient.getLogs({
-      address: ADDRESSES.FACTORY,
+      address: this.addresses.FACTORY,
       event: parseAbiItem(
         "event TokenCreated(address msgSender, address indexed tokenAddress, address indexed tokenAdmin, string tokenImage, string tokenName, string tokenSymbol, string tokenMetadata, string tokenContext, int24 startingTick, address poolHook, bytes32 poolId, address pairedToken, address locker, address mevModule, uint256 extensionsSupply, address[] extensions)"
       ),

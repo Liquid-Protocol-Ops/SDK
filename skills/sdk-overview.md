@@ -330,10 +330,10 @@ await sdk.updateMetadata(tokenAddress, buildMetadata({
 
 | Parameter | Default | Notes |
 |-----------|---------|-------|
-| Fee | 1% buy + 1% sell | Static, hook-controlled via `0x800000` flag |
+| Fee | 1% base, up to 5% | Dynamic-fee hook (`HOOK_DYNAMIC_FEE_V2`), `0x800000` flag |
 | Fee conversion | All → ETH | `FeePreference.Paired` per recipient |
 | Positions | 5-position Liquid layout | 10%/50%/15%/20%/5% from ~$20K to ~$1.2B |
-| MEV module | Sniper Auction V2 | 80%→40% over 20s, 5 rounds, 2-block interval |
+| MEV module | Descending fees | 50%→1% over 120s |
 | Tick spacing | 200 | |
 | Starting tick | -230400 | ~10 ETH / ~$20K market cap |
 | Token supply | 100 billion (18 decimals) | Fixed for all tokens |
@@ -357,9 +357,9 @@ import { ADDRESSES, EXTERNAL, FEE, TOKEN, DEFAULTS, POOL_POSITIONS } from "liqui
 
 // Key addresses
 ADDRESSES.FACTORY                    // Token factory
-ADDRESSES.HOOK_STATIC_FEE_V2        // Default hook (1% both ways)
+ADDRESSES.HOOK_DYNAMIC_FEE_V2       // Default hook (dynamic fee)
 ADDRESSES.LP_LOCKER_FEE_CONVERSION  // Default locker (fees → ETH)
-ADDRESSES.SNIPER_AUCTION_V2         // Default MEV module
+ADDRESSES.MEV_DESCENDING_FEES       // Default MEV module
 
 // Fee constants
 FEE.DENOMINATOR    // 1,000,000

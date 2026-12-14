@@ -46,7 +46,9 @@ For token deployment, follow the instructions in node_modules/liquid-sdk/skills/
 npm install liquid-sdk viem
 ```
 
-> **Defaults**: Static 1% fee (both buy and sell), 5-position Liquid layout, Sniper Auction MEV (80%→40% over 20s, 5 rounds), tick spacing 200, starting tick -230400 (~10 ETH market cap). All fees converted to ETH before distribution.
+> **Defaults** (since 1.8.0): dynamic-fee hook (1% base fee, rising to 5% with volatility), descending-fee MEV protection (50%→1% over 120s), 5-position Liquid layout, tick spacing 200, starting tick -230400 (~10 ETH market cap). All fees converted to ETH before distribution. The static 1% hook and the sniper auction are still available: pass `hook`/`poolData` and `mevModule`/`mevModuleData` explicitly.
+>
+> **Chains**: Base (default) and Robinhood Chain. Use `new LiquidSDK({ publicClient, walletClient, chainId: ROBINHOOD_CHAIN_ID })` for Robinhood Chain (4663); the SDK then uses that chain's addresses everywhere.
 
 ### Default Liquidity Positions
 

@@ -161,7 +161,7 @@ const txHash = await sdk.collectRewardsWithoutUnlock(tokenAddress);
 await publicClient.waitForTransactionReceipt({ hash: txHash });
 ```
 
-**Important:** After deployment, the sniper auction MEV module may block early reward collection. If `collectRewardsWithoutUnlock` reverts with `ManagerLocked`, wait for the auction period to end.
+**Important:** After deployment, the MEV module may block early reward collection. If `collectRewardsWithoutUnlock` reverts with `ManagerLocked`, wait for the MEV window to end (`getPoolUnlockTime`).
 
 #### `sdk.updateRewardRecipient(tokenAddress, rewardIndex, newRecipient)` — Change reward recipient
 
@@ -509,11 +509,11 @@ When calling `deployToken`, all fields except `name` and `symbol` are optional. 
 | `image` | `""` | Empty string |
 | `metadata` | `""` | Empty string |
 | `context` | `'{"interface":"SDK"}'` | Auto-set via `buildContext()` |
-| `hook` | `ADDRESSES.HOOK_STATIC_FEE_V2` | Static 1% buy + 1% sell |
+| `hook` | `ADDRESSES.HOOK_DYNAMIC_FEE_V2` | Dynamic fee: 1% base, up to 5% with volatility |
 | `pairedToken` | `EXTERNAL.WETH` | Base WETH |
 | `tickIfToken0IsLiquid` | `-230400` | ≈10 ETH market cap |
 | `tickSpacing` | `200` | Uniswap V4 tick spacing |
-| `poolData` | `encodeStaticFeePoolData(100, 100)` | 1% sell, 1% buy |
+| `poolData` | `buildDynamicFeePoolData(DEFAULT_DYNAMIC_FEE_VARS)` | Static-fee layout if you pick `HOOK_STATIC_FEE_V2` |
 | `locker` | `ADDRESSES.LP_LOCKER_FEE_CONVERSION` | LP locker with fee conversion to ETH |
 | `rewardAdmins` | `[walletAddress]` | Deployer is admin |
 | `rewardRecipients` | `[walletAddress]` | Deployer gets rewards |
@@ -521,7 +521,8 @@ When calling `deployToken`, all fields except `name` and `symbol` are optional. 
 | `tickLower` | `[-230400, -216000, -202000, -155000, -141000]` | 5-position Liquid layout |
 | `tickUpper` | `[-216000, -155000, -155000, -120000, -120000]` | 5-position Liquid layout |
 | `positionBps` | `[1000, 5000, 1500, 2000, 500]` | 10% / 50% / 15% / 20% / 5% |
-| `mevModule` | `ADDRESSES.SNIPER_AUCTION_V2` | 80%→40% over 20s |
+| `mevModule` | `ADDRESSES.MEV_DESCENDING_FEES` | Descending fees |
+| `mevModuleData` | `buildDescendingMevData(DEFAULT_DESCENDING_MEV)` | 50%→1% over 120s; sniper-auction layout for any other module |
 | `extensions` | `[]` | No extensions |
 
 ---
