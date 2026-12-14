@@ -1,4 +1,5 @@
 import type { Address, Hash, Hex } from "viem";
+import type { SupportedChainId } from "./constants";
 
 // ── On-chain struct mirrors ──────────────────────────────────────────
 
@@ -256,6 +257,8 @@ export interface TokenRewardInfo {
 export interface LiquidSDKConfig {
   publicClient?: any; // viem PublicClient — auto-created if omitted
   walletClient?: any; // viem WalletClient
+  /** Target chain: 8453 (Base, the default) or 4663 (Robinhood Chain). */
+  chainId?: SupportedChainId;
 }
 
 // ── Sniper Auction Bid types ─────────────────────────────────────────
