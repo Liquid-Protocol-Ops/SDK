@@ -162,6 +162,6 @@ export const DEFAULTS = {
 
 // ── Chain ────────────────────────────────────────────────────────────
 
-export const DEFAULT_CHAIN = base;
+export const DEFAULT_CHAIN: typeof base = base;
 export const DEFAULT_CHAIN_ID = 8453;
 export const DEFAULT_RPC_URL = "https://base.drpc.org";
