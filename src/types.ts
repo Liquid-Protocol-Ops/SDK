@@ -104,7 +104,7 @@ export interface DeployTokenParams {
   tokenAdmin?: Address;
   salt?: Hex;
 
-  /** Hook address. Defaults to HOOK_STATIC_FEE_V2 (1% fee) */
+  /** Hook address. Defaults to HOOK_DYNAMIC_FEE_V2 */
   hook?: Address;
   /** Quote token. Defaults to WETH */
   pairedToken?: Address;
@@ -112,10 +112,10 @@ export interface DeployTokenParams {
   tickIfToken0IsLiquid?: number;
   /** Tick spacing. Defaults to 200 */
   tickSpacing?: number;
-  /** Pool-specific hook data. Defaults to static 1% fee encoded for V2 hook */
+  /** Pool-specific hook data. Defaults to DEFAULT_DYNAMIC_FEE_VARS for the dynamic hook, or a static 1% fee if you pass the static hook */
   poolData?: Hex;
 
-  /** LP locker address. Defaults to LP_LOCKER */
+  /** LP locker address. Defaults to LP_LOCKER_FEE_CONVERSION */
   locker?: Address;
   /** Reward admin addresses */
   rewardAdmins?: Address[];
@@ -132,9 +132,9 @@ export interface DeployTokenParams {
   /** Locker-specific data */
   lockerData?: Hex;
 
-  /** MEV module address. Defaults to SNIPER_AUCTION_V2 */
+  /** MEV module address. Defaults to MEV_DESCENDING_FEES */
   mevModule?: Address;
-  /** MEV module data. Defaults to 80%→40% decay over 20s */
+  /** MEV module data. Defaults to DEFAULT_DESCENDING_MEV (50% → 1% over 120s), or the sniper auction's 80%→40% over 20s if you pass that module */
   mevModuleData?: Hex;
 
   /** Extension configs (vault, airdrop, etc.) */
